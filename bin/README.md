@@ -9,8 +9,8 @@ They are unmodified binaries (taken from the official CachyOS package of the
 same upstream release) and are invoked as external programs by the plugin;
 no ydotool code is linked into the plugin itself.
 
-The Vosk native library (`libvosk.so`, Apache-2.0, Alpha Cephei) and the
-speech model are NOT in this repository; the plugin downloads them on first
-use from their official sources with pinned SHA-256 checksums (see main.py):
-the vosk 0.3.45 wheel from PyPI and `vosk-model-small-en-us-0.15` from
-alphacephei.com.
+The speech engine is NOT in this repository either: on first use the
+plugin installs faster-whisper 1.2.1 (MIT, Systran) from PyPI into a
+private venv and downloads OpenAI's Whisper `small.en` model (MIT) from
+the Hugging Face hub (see main.py). After that one setup, everything
+runs locally and offline.

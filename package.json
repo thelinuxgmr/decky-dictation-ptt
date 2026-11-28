@@ -1,7 +1,7 @@
 {
   "name": "decky-dictation-ptt",
-  "version": "1.0.0",
-  "description": "Offline push-to-talk voice dictation for Steam Deck Game Mode (Vosk + ydotool).",
+  "version": "2.0.0",
+  "description": "Offline push-to-talk voice dictation for Steam Deck Game Mode (Whisper + ydotool), with a WoW slash-command mode.",
   "type": "module",
   "scripts": {
     "build": "rollup -c",

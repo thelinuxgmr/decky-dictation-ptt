@@ -1,13 +1,17 @@
 """
-Decky Dictation PTT backend (store build).
+Decky Dictation PTT backend.
 
 Self-contained edition of Decky Dictation PTT:
 
-- On first use it downloads the Vosk runtime library and the small en-US
-  speech model into the plugin's runtime directory (SHA-256 pinned below).
+- On first use it builds a private Python venv in the plugin's runtime
+  directory, installs faster-whisper (pinned below) from PyPI, and
+  downloads OpenAI's Whisper "small.en" speech model (~460 MB) from the
+  Hugging Face hub. After that one setup, dictation works completely
+  offline: recognition runs on the Deck's CPU, nothing leaves the device.
 - A bundled, private ydotoold provides /dev/uinput typing.
-- The recognizer (dictation_engine.py, Python standard library only) runs
-  as the desktop session user so it can reach the microphone.
+- The recognizer (dictation_engine.py) runs as the desktop session user
+  so it can reach the microphone. It records while dictation is active
+  and transcribes the whole utterance when it stops.
 - Push-to-talk: a thread in this backend watches the Steam Deck
   controller's hidraw reports for the L4+R4 chord and starts/stops
   dictation while the chord is held. No systemd units, no files outside
@@ -16,7 +20,6 @@ Self-contained edition of Decky Dictation PTT:
 
 import asyncio
 import glob
-import hashlib
 import os
 import pwd
 import select
@@ -24,8 +27,6 @@ import shutil
 import subprocess
 import threading
 import time
-import urllib.request
-import zipfile
 
 import decky
 
@@ -40,11 +41,11 @@ YDOTOOLD_BIN = os.path.join(PLUGIN_DIR, "bin", "ydotoold")
 DAEMON_SOCKET = os.path.join(RUNTIME_DIR, "ydotoold.sock")
 ENGINE_LOG = os.path.join(RUNTIME_DIR, "engine.log")
 
-WHEEL_URL = "https://files.pythonhosted.org/packages/fc/ca/83398cfcd557360a3d7b2d732aee1c5f6999f68618d1645f38d53e14c9ff/vosk-0.3.45-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.whl"
-WHEEL_SHA256 = "25e025093c4399d7278f543568ed8cc5460ac3a4bf48c23673ace1e25d26619f"
-MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
-MODEL_SHA256 = "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498"
-MODEL_DIRNAME = "vosk-model-small-en-us-0.15"
+FASTER_WHISPER_VERSION = "1.2.1"
+MODEL_NAME = "small.en"
+VENV_DIR = os.path.join(ASSETS_DIR, "venv")
+VENV_PYTHON = os.path.join(VENV_DIR, "bin", "python")
+MODEL_DIR = os.path.join(ASSETS_DIR, "model")
 
 # Push-to-talk chord. Steam Deck controller reports are 64 bytes; byte 13
 # is the back-paddle bitfield (bit 1 = one paddle, bit 2 = the other), so
@@ -77,26 +78,18 @@ def _user_env() -> dict:
     }
 
 
-def _sha256_of(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
-def _download(url: str, dest: str, sha256: str) -> None:
-    if os.path.exists(dest) and _sha256_of(dest) == sha256:
-        return
-    tmp = dest + ".part"
-    req = urllib.request.Request(url, headers={"User-Agent": "decky-dictation-ptt/1.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
-        shutil.copyfileobj(resp, out, 1 << 20)
-    digest = _sha256_of(tmp)
-    if digest != sha256:
-        os.remove(tmp)
-        raise RuntimeError(f"checksum mismatch for {url}: got {digest}")
-    os.replace(tmp, dest)
+def _run_setup_cmd(cmd: list, env: dict) -> None:
+    result = subprocess.run(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=1800,
+        check=False,
+    )
+    if result.returncode != 0:
+        tail = result.stdout.decode("utf-8", "replace")[-2000:]
+        raise RuntimeError(f"setup command failed ({' '.join(cmd)}):\n{tail}")
 
 
 class Plugin:
@@ -132,28 +125,43 @@ class Plugin:
 
     def _setup_blocking(self) -> None:
         os.makedirs(ASSETS_DIR, exist_ok=True)
-        libvosk = os.path.join(ASSETS_DIR, "vosk", "libvosk.so")
-        if not os.path.exists(libvosk):
-            self._setup_detail = "downloading the speech engine"
-            wheel = os.path.join(ASSETS_DIR, "vosk.whl")
-            _download(WHEEL_URL, wheel, WHEEL_SHA256)
-            with zipfile.ZipFile(wheel) as z:
-                names = [n for n in z.namelist() if n.endswith("libvosk.so")]
-                if not names:
-                    raise RuntimeError("libvosk.so not found in the vosk wheel")
-                os.makedirs(os.path.dirname(libvosk), exist_ok=True)
-                with z.open(names[0]) as src, open(libvosk, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-            os.remove(wheel)
-        model_dir = os.path.join(ASSETS_DIR, MODEL_DIRNAME)
-        if not os.path.isdir(model_dir):
-            self._setup_detail = "downloading the speech model (~40 MB, one time)"
-            zip_path = os.path.join(ASSETS_DIR, "model.zip")
-            _download(MODEL_URL, zip_path, MODEL_SHA256)
-            self._setup_detail = "unpacking the speech model"
-            with zipfile.ZipFile(zip_path) as z:
-                z.extractall(ASSETS_DIR)
-            os.remove(zip_path)
+        env = _user_env()
+        python3 = shutil.which("python3", path=env["PATH"]) or "/usr/bin/python3"
+        if not os.path.exists(VENV_PYTHON):
+            self._setup_detail = "creating the speech engine environment"
+            _run_setup_cmd([python3, "-m", "venv", VENV_DIR], env)
+            self._setup_detail = (
+                "installing the Whisper speech engine "
+                f"(faster-whisper {FASTER_WHISPER_VERSION}, one time)"
+            )
+            _run_setup_cmd(
+                [
+                    VENV_PYTHON,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-input",
+                    f"faster-whisper=={FASTER_WHISPER_VERSION}",
+                ],
+                env,
+            )
+        model_ready = os.path.join(MODEL_DIR, ".model-ready")
+        if not os.path.exists(model_ready):
+            self._setup_detail = "downloading the Whisper speech model (~460 MB, one time)"
+            os.makedirs(MODEL_DIR, exist_ok=True)
+            _run_setup_cmd(
+                [
+                    VENV_PYTHON,
+                    "-c",
+                    "from faster_whisper import WhisperModel; "
+                    f"WhisperModel({MODEL_NAME!r}, device='cpu', "
+                    "compute_type='int8', "
+                    f"download_root={MODEL_DIR!r})",
+                ],
+                env,
+            )
+            with open(model_ready, "w") as f:
+                f.write(MODEL_NAME + "\n")
         self._setup_detail = ""
 
     async def _ensure_setup(self) -> bool:
@@ -233,19 +241,16 @@ class Plugin:
             return False
         pw = _session_user()
         env = _user_env()
-        python3 = shutil.which("python3", path=env["PATH"]) or "/usr/bin/python3"
-        libvosk = os.path.join(ASSETS_DIR, "vosk", "libvosk.so")
-        model_dir = os.path.join(ASSETS_DIR, MODEL_DIRNAME)
         try:
             logf = open(ENGINE_LOG, "ab")
             self._engine = subprocess.Popen(
                 [
-                    python3,
+                    VENV_PYTHON,
                     ENGINE_PATH,
-                    "--libvosk",
-                    libvosk,
-                    "--model",
-                    model_dir,
+                    "--model-dir",
+                    MODEL_DIR,
+                    "--model-name",
+                    MODEL_NAME,
                     "--ydotool",
                     YDOTOOL_BIN,
                     "--socket",
@@ -275,7 +280,10 @@ class Plugin:
             return
         if self._engine and self._engine.poll() is None:
             self._engine.terminate()
-            for _ in range(30):
+            # The engine transcribes and types AFTER it gets the stop
+            # signal (that's the whole Whisper flow), so give it real
+            # time to finish before resorting to kill.
+            for _ in range(300):
                 if self._engine.poll() is not None:
                     break
                 await asyncio.sleep(0.1)
